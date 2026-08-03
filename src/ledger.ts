@@ -305,7 +305,7 @@ export class EffectLedger {
       // start the effect, and must not start it now.
       this.assertSameEffect(existing, spec.tool, argsHash);
       if (existing.status === 'done') return existing.result as T;
-      return this.contend(existing, spec);
+      return this.contend(existing, spec, argsHash);
     }
     if (typeof claim.token !== 'string' || claim.token.length === 0) {
       throw new LedgerError(`Store granted a claim for ${key} without a token`, 'badStore');
@@ -351,15 +351,22 @@ export class EffectLedger {
     // The lease goes with it. This caller has stopped trying, so making
     // the next one wait out a lease nobody is using turns a resolvable
     // effect into a stall.
-    await this.store.settle(
-      {
-        ...record,
-        status: 'failed',
-        error: error instanceof Error ? error.message : String(error),
-        leaseUntil: undefined,
-      },
-      token,
-    );
+    try {
+      await this.store.settle(
+        {
+          ...record,
+          status: 'failed',
+          error: error instanceof Error ? error.message : String(error),
+          leaseUntil: undefined,
+        },
+        token,
+      );
+    } catch (fenced) {
+      // The claim moved on while this attempt was failing. Whoever holds
+      // it now has a fresher view than this stale failure report, and the
+      // caller still gets the original error.
+      if (!(fenced instanceof LedgerError) || fenced.code !== 'fenced') throw fenced;
+    }
   }
 
   /**
@@ -371,7 +378,11 @@ export class EffectLedger {
    * loser deletes the record and sends — and then the winner's request
    * arrives too. So a live lease is waited out, never reconciled.
    */
-  private async contend<T>(record: EffectRecord, spec: EffectSpec<T>): Promise<T> {
+  private async contend<T>(
+    record: EffectRecord,
+    spec: EffectSpec<T>,
+    argsHash: string,
+  ): Promise<T> {
     const deadline = this.#clock() + this.#waitMs;
     let current = record;
 
@@ -383,12 +394,12 @@ export class EffectLedger {
       // discarded and replaced by a different effect under the same key
       // while this loop is asleep, and returning that result would answer
       // a question this caller never asked.
-      this.assertSameEffect(seen, spec.tool, hashArgs(spec.args));
+      this.assertSameEffect(seen, spec.tool, argsHash);
       current = seen;
       if (current.status === 'done') return current.result as T;
     }
     if (this.leaseHeld(current)) throw new EffectInFlightError(current);
-    return this.resolve(current, spec);
+    return this.resolve(current, spec, argsHash);
   }
 
   private leaseHeld(record: EffectRecord): boolean {
@@ -402,7 +413,11 @@ export class EffectLedger {
   /**
    * Decide what to do with an intent or a failure left by an earlier run.
    */
-  private async resolve<T>(record: EffectRecord, spec: EffectSpec<T>): Promise<T> {
+  private async resolve<T>(
+    record: EffectRecord,
+    spec: EffectSpec<T>,
+    argsHash: string,
+  ): Promise<T> {
     if (!spec.reconcile) throw new UnresolvedEffectError(record);
 
     // A fresh token, minted by the store, which invalidates the previous
@@ -414,10 +429,21 @@ export class EffectLedger {
     });
     if (!taken) return this.once(record.key, spec);
     const token = taken.token;
+
+    // The record that came back from takeover is the authoritative one —
+    // an override or another attempt can have replaced the key between
+    // the claim and now, and reconciling the OLD snapshot would settle a
+    // different effect with this one's conclusion.
+    this.assertSameEffect(taken.record, spec.tool, argsHash);
+
     const verdict = await spec.reconcile(taken.record);
     if (verdict?.state === 'performed') {
+      // Spread the taken record, not the stale one. Writing the old
+      // snapshot back would restore the previous owner and hand the
+      // fencing token this takeover just invalidated back to a worker
+      // that could then delete the reconciled result.
       await this.store.settle(
-        { ...record, status: 'done', result: verdict.result, error: undefined },
+        { ...taken.record, status: 'done', result: verdict.result, error: undefined },
         token,
       );
       return verdict.result as T;

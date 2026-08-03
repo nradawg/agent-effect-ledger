@@ -526,17 +526,62 @@ describe('leases', () => {
     await expect(waiting).rejects.toThrow(/took a different path/);
   });
 
-  it('refuses a settle from a caller whose claim was taken over', async () => {
+  it('will not let a settle payload hand ownership to someone else', async () => {
+    // Ownership comes from the token that was checked, not from the record
+    // the caller supplied — otherwise a stale snapshot writes an old owner
+    // back and undoes the fencing that just admitted it.
     const store = createMemoryStore();
-    const key = 'k';
-    const first = await store.claim(
-      { key, status: 'intent', tool: 't', argsHash: 'h' },
-      { leaseMs: 10, now: 0 },
+    const claim = await store.claim(
+      { key: 'k', status: 'intent', tool: 't', argsHash: 'h' },
+      { leaseMs: 1000, now: 0 },
     );
-    await store.settle({ ...first.record, owner: 'someone-else' }, first.token!);
+    await store.settle({ ...claim.record, owner: 'someone-else' }, claim.token!);
+    expect((await store.get('k'))!.owner).toBe(claim.token);
+  });
+
+  it('does not let a paused worker recreate an operator-discarded record', async () => {
+    // Manual recovery has to stick. A settle that treats "no record" as
+    // "nothing to fence against" resurrects exactly what was cleared.
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store);
+    const claim = await store.claim(
+      { key: 'k', status: 'intent', tool: 't', argsHash: 'h' },
+      { leaseMs: 1000, now: 0 },
+    );
+    await ledger.discardManually('k');
     await expect(
-      store.settle({ ...first.record, status: 'done', result: 'stale' }, first.token!),
-    ).rejects.toThrow(/belongs to another caller/);
+      store.settle({ ...claim.record, status: 'done', result: 'zombie' }, claim.token!),
+    ).rejects.toThrow(/no longer exists/);
+    expect(await store.get('k')).toBeUndefined();
+  });
+
+  it('reconciles the record takeover returned, not the stale snapshot', async () => {
+    // An override can replace the key between the claim and the takeover,
+    // and reconciling the OLD snapshot settles a different effect with
+    // this one's conclusion.
+    let now = 1_000_000;
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store, { leaseMs: 100, waitMs: 0, pollMs: 1, clock: () => now });
+    const key = Causal.root('run-1').next();
+    const stale = await store.claim(
+      { key, status: 'intent', tool: 'email.send', argsHash: hashArgs({ to: 'a@b.c' }) },
+      { leaseMs: 100, now },
+    );
+    now += 500;
+    await store.override(key, {
+      ...stale.record,
+      tool: 'wire.transfer',
+      argsHash: hashArgs({ amount: 900 }),
+      leaseUntil: undefined,
+    });
+    await expect(
+      ledger.once(key, {
+        tool: 'email.send',
+        args: { to: 'a@b.c' },
+        perform: async () => 'x',
+        reconcile: async () => ({ state: 'performed', result: 'not mine' }),
+      }),
+    ).rejects.toThrow(/took a different path/);
   });
 
   it('will not demote a completed record', async () => {

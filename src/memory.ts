@@ -30,12 +30,13 @@ export function createMemoryStore(): MemoryStore {
   /**
    * A write is refused unless the caller still holds the claim.
    *
-   * Without the check, a worker that stalled past its lease — long enough
-   * for another to take the key over — can come back and overwrite the
-   * newer attempt's record with its own stale conclusion.
+   * Strict equality, and an absent record is NOT a free pass. Without
+   * that, a worker paused while an operator discarded its stranded record
+   * comes back, finds nothing there, and RECREATES the record it was
+   * supposed to have lost — so manual recovery never sticks.
    */
-  const owned = (record: EffectRecord, token: string): boolean =>
-    record.owner === undefined || record.owner === token;
+  const owned = (record: EffectRecord | undefined, token: string): boolean =>
+    record !== undefined && record.owner !== undefined && record.owner === token;
 
   return {
     records,
@@ -59,9 +60,9 @@ export function createMemoryStore(): MemoryStore {
     },
     async settle(record, token) {
       const existing = records.get(record.key);
-      if (existing && !owned(existing, token)) {
+      if (!owned(existing, token)) {
         throw new LedgerError(
-          `Cannot settle ${record.key}: the claim now belongs to another caller`,
+          `Cannot settle ${record.key}: ${existing ? 'the claim now belongs to another caller' : 'it no longer exists'}`,
           'fenced',
         );
       }
@@ -70,7 +71,11 @@ export function createMemoryStore(): MemoryStore {
       // to 'failed', or to a different result — erases an answer the
       // caller already received. Only `override` can move it.
       if (existing?.status === 'done') return;
-      records.set(record.key, { ...record });
+      // Ownership comes from the token that was checked, not from the
+      // record the caller handed over. A caller that spreads a stale
+      // snapshot would otherwise write an old owner back and undo the
+      // fencing that just admitted it.
+      records.set(record.key, { ...record, owner: token });
     },
     async takeover(key, options: ClaimOptions) {
       const existing = records.get(key);
