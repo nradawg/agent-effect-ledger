@@ -85,6 +85,27 @@ export interface LedgerStore {
   settle(record: EffectRecord, token: string): Promise<void>;
   /** Remove a record, only if `token` still holds the claim. */
   discard(key: string, token: string): Promise<void>;
+  /**
+   * Take over a record whose claim has lapsed, minting a NEW token.
+   *
+   * Reconciling under the previous owner's token fences nothing: the
+   * stalled worker holds that same token and can settle over whatever the
+   * reconciliation concluded. Takeover has to invalidate it, which means
+   * the store mints the replacement — atomically, so two reconcilers
+   * cannot both believe they own the record.
+   *
+   * Returns undefined when there is nothing to take: no record, a lease
+   * still running, or an effect already done.
+   */
+  takeover(key: string, options: ClaimOptions): Promise<{ record: EffectRecord; token: string } | undefined>;
+  /**
+   * Operator escape hatch: replace or remove a record unconditionally.
+   *
+   * Every other write is fenced and monotonic. This one is not, because a
+   * human resolving a stuck effect needs to be able to say what happened
+   * regardless of what the ledger believes.
+   */
+  override(key: string, record: EffectRecord | undefined): Promise<void>;
   get(key: string): Promise<EffectRecord | undefined>;
 }
 
@@ -96,7 +117,21 @@ export interface LedgerStore {
  */
 export type Reconciliation =
   | { state: 'performed'; result: unknown }
-  | { state: 'not-performed' }
+  | {
+      state: 'not-performed';
+      /**
+       * And it CANNOT arrive later.
+       *
+       * Plain `not-performed` is a statement about the provider's records
+       * right now, which is weaker than it sounds: a client timeout can
+       * reject while the request is still queued on the far side, so the
+       * probe truthfully reports nothing and the request lands a second
+       * later. Set this only when the window is closed — the request id
+       * was rejected, the idempotency window expired, the connection was
+       * never established.
+       */
+      certain?: boolean;
+    }
   | { state: 'unknown' };
 
 export interface LedgerOptions {
@@ -370,10 +405,16 @@ export class EffectLedger {
   private async resolve<T>(record: EffectRecord, spec: EffectSpec<T>): Promise<T> {
     if (!spec.reconcile) throw new UnresolvedEffectError(record);
 
-    const verdict = await spec.reconcile(record);
-    // The owner's token, so a stale worker that wakes up cannot overwrite
-    // whatever this reconciliation concludes.
-    const token = record.owner ?? '';
+    // A fresh token, minted by the store, which invalidates the previous
+    // owner's. Reconciling under the stale token fences nothing — the
+    // worker that stalled still holds it and can settle over this.
+    const taken = await this.store.takeover(record.key, {
+      leaseMs: this.#leaseMs,
+      now: this.#clock(),
+    });
+    if (!taken) return this.once(record.key, spec);
+    const token = taken.token;
+    const verdict = await spec.reconcile(taken.record);
     if (verdict?.state === 'performed') {
       await this.store.settle(
         { ...record, status: 'done', result: verdict.result, error: undefined },
@@ -382,26 +423,28 @@ export class EffectLedger {
       return verdict.result as T;
     }
     if (verdict?.state === 'not-performed') {
-      // "Not performed" is a statement about the PROVIDER, not about the
-      // worker that was going to call it. A record still in 'intent' with
-      // a lapsed lease has an owner that never came back to say it
-      // stopped — it may be paused inside `perform` right now, about to
-      // send. Only the provider's own idempotency can make a second call
-      // safe here.
-      if (record.status === 'intent' && !spec.safeToRepeat) {
+      // "Not performed" is a statement about the PROVIDER as of now, not
+      // about whether the request can still arrive. A recorded timeout is
+      // no safer than a lapsed claim: the client gave up, the request may
+      // be queued on the far side, and the probe reports nothing because
+      // it has not landed YET.
+      //
+      // So a second call needs one of two guarantees, and neither can be
+      // inferred: the provider collapses repeats of this key, or the
+      // probe can say the window is closed.
+      if (!spec.safeToRepeat && verdict.certain !== true) {
         throw new UnresolvedEffectError(
-          record,
-          'its claim lapsed without the previous attempt reporting back. The provider says it ' +
-            'has not seen the effect, but that attempt may still be in flight — set ' +
-            '`safeToRepeat` if the tool sends this key as a provider-side idempotency key',
+          taken.record,
+          'the provider has no record of it — but a request that has not arrived yet looks ' +
+            'exactly the same. Set `safeToRepeat` if the tool sends this key as a ' +
+            'provider-side idempotency key, or return `certain: true` when the probe can ' +
+            'rule out a late arrival',
         );
       }
-      // Safe to run: the previous attempt returned and recorded a failure
-      // (so it is not still going), or the provider collapses repeats.
-      await this.store.discard(record.key, token);
+      await this.store.discard(taken.record.key, token);
       return this.once(record.key, spec);
     }
-    throw new UnresolvedEffectError(record);
+    throw new UnresolvedEffectError(taken.record);
   }
 
   /**
@@ -427,16 +470,19 @@ export class EffectLedger {
   async settleManually(key: string, result: unknown): Promise<void> {
     const record = await this.store.get(key);
     if (!record) throw new LedgerError(`No effect recorded for ${key}`, 'notClaimed');
-    await this.store.settle(
-      { ...record, status: 'done', result, error: undefined },
-      record.owner ?? '',
-    );
+    await this.store.override(key, {
+      ...record,
+      status: 'done',
+      result,
+      error: undefined,
+      owner: undefined,
+      leaseUntil: undefined,
+    });
   }
 
   /** Release a key an operator established was never performed. */
   async discardManually(key: string): Promise<void> {
-    const record = await this.store.get(key);
-    await this.store.discard(key, record?.owner ?? '');
+    await this.store.override(key, undefined);
   }
 
   /** Every effect whose outcome is still unknown. */

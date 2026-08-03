@@ -234,7 +234,7 @@ describe('intent without result', () => {
     expect((await store.get(key))!.status).toBe('done');
   });
 
-  it('retries when the tool says it never landed', async () => {
+  it('retries when the tool can rule out a late arrival', async () => {
     const { store, key } = await stranded();
     const ledger = new EffectLedger(store);
     const log: string[] = [];
@@ -242,10 +242,28 @@ describe('intent without result', () => {
       tool: 'email.send',
       args: { to: 'a@b.c' },
       perform: send(log, 'retry'),
-      reconcile: async () => ({ state: 'not-performed' }),
+      reconcile: async () => ({ state: 'not-performed', certain: true }),
     });
     expect(result).toBe('sent:retry');
     expect(log).toEqual(['retry']);
+  });
+
+  it('refuses a plain "not performed" after an ambiguous failure', async () => {
+    // A client timeout can reject while the request is still queued on
+    // the far side, so the probe reports nothing because it has not
+    // landed YET. That is indistinguishable from never.
+    const { store, key } = await stranded();
+    const ledger = new EffectLedger(store);
+    const perform = vi.fn(async () => 'would be the second send');
+    await expect(
+      ledger.once(key, {
+        tool: 'email.send',
+        args: { to: 'a@b.c' },
+        perform,
+        reconcile: async () => ({ state: 'not-performed' }),
+      }),
+    ).rejects.toThrow(/has not arrived yet looks exactly the same/);
+    expect(perform).not.toHaveBeenCalled();
   });
 
   it('still refuses when the tool cannot tell', async () => {
@@ -400,8 +418,18 @@ describe('leases', () => {
         perform,
         reconcile: async () => ({ state: 'not-performed' }),
       }),
-    ).rejects.toThrow(/may still be in flight/);
+    ).rejects.toThrow(/has not arrived yet looks exactly the same/);
     expect(perform).not.toHaveBeenCalled();
+  });
+
+  it('counts attempts across takeovers', async () => {
+    const store = createMemoryStore();
+    await store.claim(
+      { key: 'k', status: 'intent', tool: 't', argsHash: 'h' },
+      { leaseMs: 10, now: 0 },
+    );
+    await store.takeover('k', { leaseMs: 10, now: 100 });
+    expect((await store.get('k'))!.attempts).toBe(2);
   });
 
   it('retries a lapsed claim when the provider collapses repeats', async () => {
@@ -426,29 +454,52 @@ describe('leases', () => {
     expect(log).toEqual(['idempotent']);
   });
 
-  it('still retries a recorded failure without needing that promise', async () => {
-    // A failure was RECORDED, so the previous attempt returned and is not
-    // still going. That is what makes the retry safe.
+  it('mints a NEW token on takeover so the stalled worker is fenced out', async () => {
+    // Reconciling under the previous owner's token fences nothing: that
+    // worker still holds it and can settle over the conclusion.
     const store = createMemoryStore();
-    const ledger = new EffectLedger(store);
-    const key = Causal.root('run-1').next();
+    const key = 'k';
+    const stale = await store.claim(
+      { key, status: 'intent', tool: 't', argsHash: 'h' },
+      { leaseMs: 10, now: 0 },
+    );
+    const taken = await store.takeover(key, { leaseMs: 1000, now: 5000 });
+    expect(taken).toBeDefined();
+    expect(taken!.token).not.toBe(stale.token);
     await expect(
-      ledger.once(key, {
-        tool: 't',
-        args: 1,
-        perform: async () => {
-          throw new Error('socket hang up');
-        },
-      }),
-    ).rejects.toThrow(/socket hang up/);
-    const log: string[] = [];
-    const result = await ledger.once(key, {
-      tool: 't',
-      args: 1,
-      perform: send(log, 'after failure'),
-      reconcile: async () => ({ state: 'not-performed' }),
-    });
-    expect(result).toBe('sent:after failure');
+      store.settle({ ...stale.record, status: 'done', result: 'stale write' }, stale.token!),
+    ).rejects.toThrow(/belongs to another caller/);
+  });
+
+  it('refuses to take over a claim that is still running', async () => {
+    const store = createMemoryStore();
+    await store.claim(
+      { key: 'k', status: 'intent', tool: 't', argsHash: 'h' },
+      { leaseMs: 1000, now: 0 },
+    );
+    expect(await store.takeover('k', { leaseMs: 1000, now: 500 })).toBeUndefined();
+    expect(await store.takeover('k', { leaseMs: 1000, now: 5000 })).toBeDefined();
+  });
+
+  it('refuses to take over a completed effect', async () => {
+    const store = createMemoryStore();
+    const claim = await store.claim(
+      { key: 'k', status: 'intent', tool: 't', argsHash: 'h' },
+      { leaseMs: 10, now: 0 },
+    );
+    await store.settle({ ...claim.record, status: 'done', result: 1 }, claim.token!);
+    expect(await store.takeover('k', { leaseMs: 1000, now: 5000 })).toBeUndefined();
+  });
+
+  it('will not change a completed result through settle', async () => {
+    const store = createMemoryStore();
+    const claim = await store.claim(
+      { key: 'k', status: 'intent', tool: 't', argsHash: 'h' },
+      { leaseMs: 1000, now: 0 },
+    );
+    await store.settle({ ...claim.record, status: 'done', result: 'first' }, claim.token!);
+    await store.settle({ ...claim.record, status: 'done', result: 'second' }, claim.token!);
+    expect((await store.get('k'))!.result).toBe('first');
   });
 
   it('catches divergence that appears WHILE waiting', async () => {
@@ -512,6 +563,8 @@ describe('leases', () => {
         throw new Error('write timeout');
       },
       discard: inner.discard,
+      takeover: inner.takeover,
+      override: inner.override,
       get: inner.get,
     };
     const ledger = new EffectLedger(flaky);
@@ -654,6 +707,10 @@ describe('store contract', () => {
       },
       async settle() {},
       async discard() {},
+      async takeover() {
+        return undefined;
+      },
+      async override() {},
       async get() {
         return undefined;
       },
@@ -666,10 +723,14 @@ describe('store contract', () => {
   it('reports a store that cannot list', async () => {
     const minimal: LedgerStore = {
       async claim(intent) {
-        return { record: { ...intent, attempts: 1 }, won: true };
+        return { record: { ...intent, attempts: 1 }, won: true, token: 't' };
       },
       async settle() {},
       async discard() {},
+      async takeover() {
+        return undefined;
+      },
+      async override() {},
       async get() {
         return undefined;
       },

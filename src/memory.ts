@@ -65,11 +65,31 @@ export function createMemoryStore(): MemoryStore {
           'fenced',
         );
       }
-      // Monotonic. A completed write whose acknowledgement was lost gets
-      // retried, and a retry allowed to demote 'done' to 'failed' erases
-      // a result the caller already received.
-      if (existing?.status === 'done' && record.status !== 'done') return;
+      // Completed is final. A completed write whose acknowledgement was
+      // lost gets retried, and a retry allowed to change a 'done' record —
+      // to 'failed', or to a different result — erases an answer the
+      // caller already received. Only `override` can move it.
+      if (existing?.status === 'done') return;
       records.set(record.key, { ...record });
+    },
+    async takeover(key, options: ClaimOptions) {
+      const existing = records.get(key);
+      // Nothing to take: no record, an effect already settled, or a claim
+      // that is still running and whose owner may be mid-call.
+      if (!existing || existing.status === 'done' || held(existing, options.now)) return undefined;
+      const token = mintToken(key);
+      const record: EffectRecord = {
+        ...existing,
+        attempts: existing.attempts + 1,
+        owner: token,
+        leaseUntil: options.now + options.leaseMs,
+      };
+      records.set(key, record);
+      return { record: { ...record }, token };
+    },
+    async override(key, record) {
+      if (record === undefined) records.delete(key);
+      else records.set(key, { ...record });
     },
     async discard(key, token) {
       const existing = records.get(key);
