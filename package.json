@@ -1,0 +1,37 @@
+{
+  "name": "agent-effect-ledger",
+  "version": "0.1.0",
+  "description": "Exactly-once side effects across agent retries, forks, and replays — causal-ancestry idempotency keys and an explicit reconcile probe for the crash window.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepack": "npm run build",
+    "test": "vitest run"
+  },
+  "keywords": [
+    "idempotency",
+    "exactly-once",
+    "agent",
+    "durable",
+    "replay",
+    "side-effects",
+    "ledger"
+  ],
+  "author": "Nick Raddon",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.2",
+    "typescript": "^5.5.0",
+    "vitest": "^2.0.0"
+  }
+}
