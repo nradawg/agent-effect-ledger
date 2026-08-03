@@ -154,11 +154,14 @@ function structure(object: object, seen: Set<object>): string {
     );
   }
 
-  const entries = Object.entries(object as Record<string, unknown>)
-    // A key explicitly set to undefined and a key that is absent are the
-    // same argument to every tool that reads them.
-    .filter(([, entryValue]) => entryValue !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  // Presence is preserved: `{a: 1, b: undefined}` and `{a: 1}` hash
+  // differently. `Object.hasOwn` tells them apart, and patch-shaped APIs
+  // routinely give omission and explicit-undefined different meanings —
+  // "leave this field alone" versus "clear it". Collapsing them lets a
+  // replay that meant one receive the result of the other.
+  const entries = Object.entries(object as Record<string, unknown>).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
   return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalize(entryValue, seen)}`).join(',')}}`;
 }
 

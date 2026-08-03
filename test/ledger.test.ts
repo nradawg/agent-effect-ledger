@@ -378,6 +378,103 @@ describe('leases', () => {
     expect(result).toBe('landed earlier');
   });
 
+  it('will not retry a lapsed claim just because the provider has not seen it', async () => {
+    // A worker paused by GC can still be inside perform when its lease
+    // expires; the provider truthfully says "not performed" because the
+    // request has not arrived yet. Retrying on that answer sends twice,
+    // and no local lease can retract the first call.
+    let now = 1_000_000;
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store, { leaseMs: 100, waitMs: 0, pollMs: 1, clock: () => now });
+    const key = Causal.root('run-1').next();
+    await store.claim(
+      { key, status: 'intent', tool: 't', argsHash: hashArgs(1) },
+      { leaseMs: 100, now },
+    );
+    now += 500;
+    const perform = vi.fn(async () => 'would be the second send');
+    await expect(
+      ledger.once(key, {
+        tool: 't',
+        args: 1,
+        perform,
+        reconcile: async () => ({ state: 'not-performed' }),
+      }),
+    ).rejects.toThrow(/may still be in flight/);
+    expect(perform).not.toHaveBeenCalled();
+  });
+
+  it('retries a lapsed claim when the provider collapses repeats', async () => {
+    let now = 1_000_000;
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store, { leaseMs: 100, waitMs: 0, pollMs: 1, clock: () => now });
+    const key = Causal.root('run-1').next();
+    await store.claim(
+      { key, status: 'intent', tool: 't', argsHash: hashArgs(1) },
+      { leaseMs: 100, now },
+    );
+    now += 500;
+    const log: string[] = [];
+    const result = await ledger.once(key, {
+      tool: 't',
+      args: 1,
+      perform: send(log, 'idempotent'),
+      reconcile: async () => ({ state: 'not-performed' }),
+      safeToRepeat: true,
+    });
+    expect(result).toBe('sent:idempotent');
+    expect(log).toEqual(['idempotent']);
+  });
+
+  it('still retries a recorded failure without needing that promise', async () => {
+    // A failure was RECORDED, so the previous attempt returned and is not
+    // still going. That is what makes the retry safe.
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store);
+    const key = Causal.root('run-1').next();
+    await expect(
+      ledger.once(key, {
+        tool: 't',
+        args: 1,
+        perform: async () => {
+          throw new Error('socket hang up');
+        },
+      }),
+    ).rejects.toThrow(/socket hang up/);
+    const log: string[] = [];
+    const result = await ledger.once(key, {
+      tool: 't',
+      args: 1,
+      perform: send(log, 'after failure'),
+      reconcile: async () => ({ state: 'not-performed' }),
+    });
+    expect(result).toBe('sent:after failure');
+  });
+
+  it('catches divergence that appears WHILE waiting', async () => {
+    // The record can be discarded and replaced under the same key while
+    // the polling loop is asleep; returning that result answers a
+    // question this caller never asked.
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store, { leaseMs: 5000, waitMs: 500, pollMs: 5 });
+    const key = Causal.root('run-1').next();
+    const claim = await store.claim(
+      { key, status: 'intent', tool: 'email.send', argsHash: hashArgs({ to: 'a@b.c' }) },
+      { leaseMs: 5000, now: Date.now() },
+    );
+    const waiting = ledger.once(key, {
+      tool: 'email.send',
+      args: { to: 'a@b.c' },
+      perform: async () => 'mine',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await store.settle(
+      { ...claim.record, tool: 'sms.send', status: 'done', result: 'someone else' },
+      claim.token!,
+    );
+    await expect(waiting).rejects.toThrow(/took a different path/);
+  });
+
   it('refuses a settle from a caller whose claim was taken over', async () => {
     const store = createMemoryStore();
     const key = 'k';
@@ -464,8 +561,11 @@ describe('hashArgs', () => {
     expect(hashArgs({ a: 1, b: 2 })).toBe(hashArgs({ b: 2, a: 1 }));
   });
 
-  it('treats an explicit undefined as absent', () => {
-    expect(hashArgs({ a: 1, b: undefined })).toBe(hashArgs({ a: 1 }));
+  it('keeps an explicit undefined distinct from an absent key', () => {
+    // Object.hasOwn tells them apart, and patch-shaped APIs give them
+    // different meanings — "leave this alone" versus "clear it".
+    expect(hashArgs({ a: 1, b: undefined })).not.toBe(hashArgs({ a: 1 }));
+    expect(hashArgs({ a: 1, b: undefined })).toBe(hashArgs({ b: undefined, a: 1 }));
   });
 
   it('hashes -0 and 0 alike, because they are ===', () => {

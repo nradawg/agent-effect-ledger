@@ -168,6 +168,22 @@ export interface EffectSpec<T> {
    * coin flip into an answer.
    */
   reconcile?: (record: EffectRecord) => Promise<Reconciliation>;
+  /**
+   * The tool hands the effect key to the provider as an idempotency key,
+   * so a second call with the same key is collapsed on the FAR side.
+   *
+   * Without this, an abandoned claim can only be retried once the previous
+   * performer is known to have stopped — and a lapsed lease does not
+   * establish that. A worker paused by GC or a hung socket can still be
+   * inside `perform` when its lease expires; a reconcile run at that
+   * moment truthfully answers "not performed", because the request has
+   * not arrived yet. Retrying on that answer sends twice.
+   *
+   * A local lease cannot retract a remote call. Only the provider can
+   * collapse the duplicate, so only the provider's guarantee unlocks the
+   * retry.
+   */
+  safeToRepeat?: boolean;
 }
 
 /**
@@ -177,11 +193,14 @@ export interface EffectSpec<T> {
  * whatever system it targeted.
  */
 export class UnresolvedEffectError extends LedgerError {
-  constructor(readonly record: EffectRecord) {
+  constructor(
+    readonly record: EffectRecord,
+    detail = 'its outcome is unknown',
+  ) {
     super(
-      `Effect ${record.key} (${record.tool}) was started and its outcome is unknown. ` +
+      `Effect ${record.key} (${record.tool}) was started and ${detail}. ` +
         'Retrying may duplicate it and skipping may lose it, so neither is done ' +
-        'automatically — resolve it and call settle() or discard().',
+        'automatically — resolve it and call settleManually() or discardManually().',
       'unresolved',
     );
     this.name = 'UnresolvedEffectError';
@@ -325,6 +344,11 @@ export class EffectLedger {
       await new Promise((resolve) => setTimeout(resolve, this.#pollMs));
       const seen = await this.store.get(current.key);
       if (!seen) return this.once(record.key, spec);
+      // Re-checked every lap, not once on the way in. The record can be
+      // discarded and replaced by a different effect under the same key
+      // while this loop is asleep, and returning that result would answer
+      // a question this caller never asked.
+      this.assertSameEffect(seen, spec.tool, hashArgs(spec.args));
       current = seen;
       if (current.status === 'done') return current.result as T;
     }
@@ -358,8 +382,22 @@ export class EffectLedger {
       return verdict.result as T;
     }
     if (verdict?.state === 'not-performed') {
-      // Safe to run: the far side never saw it. Clearing the record first
-      // means the retry claims a genuinely fresh key.
+      // "Not performed" is a statement about the PROVIDER, not about the
+      // worker that was going to call it. A record still in 'intent' with
+      // a lapsed lease has an owner that never came back to say it
+      // stopped — it may be paused inside `perform` right now, about to
+      // send. Only the provider's own idempotency can make a second call
+      // safe here.
+      if (record.status === 'intent' && !spec.safeToRepeat) {
+        throw new UnresolvedEffectError(
+          record,
+          'its claim lapsed without the previous attempt reporting back. The provider says it ' +
+            'has not seen the effect, but that attempt may still be in flight — set ' +
+            '`safeToRepeat` if the tool sends this key as a provider-side idempotency key',
+        );
+      }
+      // Safe to run: the previous attempt returned and recorded a failure
+      // (so it is not still going), or the provider collapses repeats.
       await this.store.discard(record.key, token);
       return this.once(record.key, spec);
     }
