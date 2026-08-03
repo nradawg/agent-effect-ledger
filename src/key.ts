@@ -30,6 +30,9 @@ export class LedgerError extends Error {
       | 'divergence'
       | 'unresolved'
       | 'notClaimed'
+      | 'inFlight'
+      | 'settlement'
+      | 'fenced'
       | 'badStore',
   ) {
     super(message);
@@ -53,19 +56,7 @@ export function canonicalize(value: unknown, seen = new Set<object>()): string {
   if (type === 'boolean') return value ? 'true' : 'false';
   if (type === 'bigint') return `big:${(value as bigint).toString()}`;
   if (type === 'string') return `s:${JSON.stringify(value)}`;
-  if (type === 'number') {
-    const number = value as number;
-    if (Number.isNaN(number)) {
-      throw new LedgerError('NaN cannot be hashed: it is not equal to itself', 'badArgs');
-    }
-    if (!Number.isFinite(number)) {
-      throw new LedgerError(`${number} cannot be hashed as an argument`, 'badArgs');
-    }
-    // -0 and 0 are `===` but serialize differently under JSON.stringify,
-    // so a replay passing one where the run recorded the other would look
-    // like divergence.
-    return `n:${Object.is(number, -0) ? '0' : String(number)}`;
-  }
+  if (type === 'number') return number(value as number);
   if (type === 'function' || type === 'symbol') {
     throw new LedgerError(`A ${type} cannot be part of an idempotency key`, 'badArgs');
   }
@@ -78,18 +69,97 @@ export function canonicalize(value: unknown, seen = new Set<object>()): string {
   }
   seen.add(object);
   try {
-    if (Array.isArray(object)) {
-      return `[${object.map((item) => canonicalize(item, seen)).join(',')}]`;
-    }
-    const entries = Object.entries(object as Record<string, unknown>)
-      // A key explicitly set to undefined and a key that is absent are the
-      // same argument to every tool that reads them.
-      .filter(([, entryValue]) => entryValue !== undefined)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalize(entryValue, seen)}`).join(',')}}`;
+    return structure(object, seen);
   } finally {
     seen.delete(object);
   }
+}
+
+function number(value: number): string {
+  if (Number.isNaN(value)) {
+    throw new LedgerError('NaN cannot be hashed: it is not equal to itself', 'badArgs');
+  }
+  if (!Number.isFinite(value)) {
+    throw new LedgerError(`${value} cannot be hashed as an argument`, 'badArgs');
+  }
+  // -0 and 0 are `===` but serialize differently under JSON.stringify, so
+  // a replay passing one where the run recorded the other would look like
+  // divergence.
+  return `n:${Object.is(value, -0) ? '0' : String(value)}`;
+}
+
+/**
+ * Structured values, each with its own tag.
+ *
+ * `Object.entries` is empty for a Date, a Map, a Set, and a RegExp — they
+ * keep their contents somewhere it does not look. Running every non-array
+ * object through it collapses `new Date(2020, 0, 1)` and
+ * `new Date(1999, 5, 5)` to the same empty object, so a replay that
+ * diverged on a timestamp is accepted as identical and handed the result
+ * of an effect it never asked for.
+ *
+ * Anything not listed here is refused rather than guessed at. A class
+ * instance with getters, a Proxy, a Buffer view with an offset — each has
+ * a plausible encoding and no obvious one, and the wrong choice is
+ * invisible until it collides.
+ */
+function structure(object: object, seen: Set<object>): string {
+  if (Array.isArray(object)) {
+    return `[${object.map((item) => canonicalize(item, seen)).join(',')}]`;
+  }
+  if (object instanceof Date) {
+    const time = object.getTime();
+    if (Number.isNaN(time)) {
+      throw new LedgerError('An Invalid Date cannot be hashed', 'badArgs');
+    }
+    return `date:${time}`;
+  }
+  if (object instanceof RegExp) return `re:${JSON.stringify(`${object.source}/${object.flags}`)}`;
+  if (object instanceof URL) return `url:${JSON.stringify(object.href)}`;
+  if (object instanceof Map) {
+    // Insertion order is not identity: two maps with the same pairs added
+    // in different orders are the same argument.
+    const pairs = [...object.entries()]
+      .map(([key, entryValue]) => `${canonicalize(key, seen)}=>${canonicalize(entryValue, seen)}`)
+      .sort();
+    return `map:{${pairs.join(',')}}`;
+  }
+  if (object instanceof Set) {
+    return `set:[${[...object].map((item) => canonicalize(item, seen)).sort().join(',')}]`;
+  }
+  if (object instanceof ArrayBuffer) {
+    return `bin:${Buffer.from(object).toString('base64')}`;
+  }
+  if (ArrayBuffer.isView(object)) {
+    const view = object as ArrayBufferView;
+    const bytes = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+    return `bin:${object.constructor.name}:${bytes.toString('base64')}`;
+  }
+
+  const prototype = Object.getPrototypeOf(object) as object | null;
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new LedgerError(
+      `A ${object.constructor?.name ?? 'non-plain'} instance cannot be hashed: its contents ` +
+        'are not enumerable properties, so it would collide with every other instance of its ' +
+        'type. Convert it to a plain object first.',
+      'badArgs',
+    );
+  }
+  // Object.entries ignores symbol keys, so they would drop out of the hash
+  // without a word and two different arguments would look identical.
+  if (Object.getOwnPropertySymbols(object).length > 0) {
+    throw new LedgerError(
+      'Arguments carry symbol-keyed properties, which cannot be part of an idempotency key',
+      'badArgs',
+    );
+  }
+
+  const entries = Object.entries(object as Record<string, unknown>)
+    // A key explicitly set to undefined and a key that is absent are the
+    // same argument to every tool that reads them.
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${canonicalize(entryValue, seen)}`).join(',')}}`;
 }
 
 /** SHA-256 of the canonical form, hex. */

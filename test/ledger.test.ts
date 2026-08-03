@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   Causal,
+  EffectInFlightError,
   EffectLedger,
   EffectNotPerformed,
   LedgerError,
+  SettlementError,
   UnresolvedEffectError,
   canonicalize,
   createMemoryStore,
@@ -312,6 +314,121 @@ describe('intent without result', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Claim leases
+// ---------------------------------------------------------------------------
+
+describe('leases', () => {
+  it('never reconciles a claim that is still live', async () => {
+    // The winner is inside perform, the provider has not seen the request
+    // yet, so reconcile truthfully answers "not performed". A loser that
+    // acts on that deletes the record and sends — and then the winner's
+    // request arrives too.
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store, { leaseMs: 1000, waitMs: 1000, pollMs: 5 });
+    const log: string[] = [];
+    const key = Causal.root('run-1').next();
+    const spec = {
+      tool: 'email.send',
+      args: {},
+      perform: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        log.push('sent');
+        return 'ok';
+      },
+      reconcile: async () => ({ state: 'not-performed' }) as const,
+    };
+    const results = await Promise.all([ledger.once(key, spec), ledger.once(key, spec)]);
+    expect(log).toEqual(['sent']);
+    expect(results).toEqual(['ok', 'ok']);
+  });
+
+  it('gives up rather than duplicating when the holder never finishes', async () => {
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store, { leaseMs: 60_000, waitMs: 40, pollMs: 5 });
+    const key = Causal.root('run-1').next();
+    const never = new Promise<string>(() => {});
+    const first = ledger.once(key, { tool: 't', args: 1, perform: () => never });
+    await expect(
+      ledger.once(key, { tool: 't', args: 1, perform: async () => 'second' }),
+    ).rejects.toThrow(EffectInFlightError);
+    void first;
+  });
+
+  it('reconciles once the lease has lapsed', async () => {
+    let now = 1_000_000;
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store, {
+      leaseMs: 100,
+      waitMs: 0,
+      pollMs: 1,
+      clock: () => now,
+    });
+    const key = Causal.root('run-1').next();
+    await store.claim(
+      { key, status: 'intent', tool: 't', argsHash: hashArgs(1) },
+      { leaseMs: 100, now },
+    );
+    now += 500;
+    const result = await ledger.once(key, {
+      tool: 't',
+      args: 1,
+      perform: async () => 'fresh',
+      reconcile: async () => ({ state: 'performed', result: 'landed earlier' }),
+    });
+    expect(result).toBe('landed earlier');
+  });
+
+  it('refuses a settle from a caller whose claim was taken over', async () => {
+    const store = createMemoryStore();
+    const key = 'k';
+    const first = await store.claim(
+      { key, status: 'intent', tool: 't', argsHash: 'h' },
+      { leaseMs: 10, now: 0 },
+    );
+    await store.settle({ ...first.record, owner: 'someone-else' }, first.token!);
+    await expect(
+      store.settle({ ...first.record, status: 'done', result: 'stale' }, first.token!),
+    ).rejects.toThrow(/belongs to another caller/);
+  });
+
+  it('will not demote a completed record', async () => {
+    // A completed write whose acknowledgement was lost gets retried, and
+    // a retry allowed to demote 'done' erases a result already returned.
+    const store = createMemoryStore();
+    const claim = await store.claim(
+      { key: 'k', status: 'intent', tool: 't', argsHash: 'h' },
+      { leaseMs: 1000, now: 0 },
+    );
+    await store.settle({ ...claim.record, status: 'done', result: 'kept' }, claim.token!);
+    await store.settle({ ...claim.record, status: 'failed', error: 'late' }, claim.token!);
+    expect((await store.get('k'))!.status).toBe('done');
+    expect((await store.get('k'))!.result).toBe('kept');
+  });
+
+  it('reports a storage failure as a settlement failure, not a tool failure', async () => {
+    // The email WAS sent. Writing 'failed' over it turns a success into an
+    // unresolved effect and invites a duplicate.
+    const inner = createMemoryStore();
+    const flaky: LedgerStore = {
+      claim: inner.claim,
+      async settle() {
+        throw new Error('write timeout');
+      },
+      discard: inner.discard,
+      get: inner.get,
+    };
+    const ledger = new EffectLedger(flaky);
+    try {
+      await ledger.once('k', { tool: 't', args: 1, perform: async () => 'delivered' });
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(SettlementError);
+      expect((error as SettlementError).result).toBe('delivered');
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Divergence
 // ---------------------------------------------------------------------------
 
@@ -379,6 +496,44 @@ describe('hashArgs', () => {
   it('hashes a repeated (non-cyclic) reference fine', () => {
     const shared = { x: 1 };
     expect(() => hashArgs({ a: shared, b: shared })).not.toThrow();
+  });
+
+  it('separates two different dates', () => {
+    // Object.entries is empty for a Date, so running it through the plain
+    // path collapses every Date to the same empty object.
+    expect(hashArgs(new Date(0))).not.toBe(hashArgs(new Date(86_400_000)));
+    expect(hashArgs(new Date(0))).toBe(hashArgs(new Date(0)));
+  });
+
+  it('separates maps, sets, and regexps by contents', () => {
+    expect(hashArgs(new Map([['a', 1]]))).not.toBe(hashArgs(new Map([['a', 2]])));
+    expect(hashArgs(new Set([1, 2]))).toBe(hashArgs(new Set([2, 1])));
+    expect(hashArgs(new Set([1]))).not.toBe(hashArgs(new Set([2])));
+    expect(hashArgs(/a/g)).not.toBe(hashArgs(/a/i));
+    expect(hashArgs(new Map([['a', 1]]))).not.toBe(hashArgs({ a: 1 }));
+  });
+
+  it('separates binary payloads', () => {
+    expect(hashArgs(new Uint8Array([1, 2]))).not.toBe(hashArgs(new Uint8Array([1, 3])));
+    expect(hashArgs(new Uint8Array([1, 2]).buffer)).not.toBe(hashArgs(new Uint8Array([1, 2])));
+  });
+
+  it('refuses a class instance rather than collapsing it', () => {
+    class Payment {
+      constructor(readonly cents: number) {}
+    }
+    expect(() => hashArgs(new Payment(100))).toThrow(/cannot be hashed/);
+    expect(() => hashArgs(new Date(NaN))).toThrow(/Invalid Date/);
+  });
+
+  it('refuses symbol-keyed properties instead of dropping them', () => {
+    expect(() => hashArgs({ [Symbol('tag')]: 1, a: 1 })).toThrow(/symbol-keyed/);
+  });
+
+  it('handles a null-prototype object', () => {
+    const bare = Object.create(null) as Record<string, unknown>;
+    bare['a'] = 1;
+    expect(hashArgs(bare)).toBe(hashArgs({ a: 1 }));
   });
 
   it('handles bigint', () => {

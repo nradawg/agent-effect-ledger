@@ -32,6 +32,16 @@ export interface EffectRecord {
   error?: string;
   /** How many times an intent has been written for this key. */
   attempts: number;
+  /**
+   * Fencing token of whoever currently holds the claim.
+   *
+   * Settling and discarding are conditional on it, so a caller that
+   * stalled long enough for its lease to lapse cannot come back and
+   * overwrite the record a newer claim is working on.
+   */
+  owner?: string;
+  /** Epoch ms after which the claim is considered abandoned. */
+  leaseUntil?: number;
 }
 
 export interface ClaimResult {
@@ -39,6 +49,15 @@ export interface ClaimResult {
   record: EffectRecord;
   /** True when THIS caller wrote the intent and owns performing the effect. */
   won: boolean;
+  /** The fencing token, when this caller won. */
+  token?: string;
+}
+
+export interface ClaimOptions {
+  /** How long this attempt's claim stays valid, in ms. */
+  leaseMs: number;
+  /** Clock, injectable so tests do not have to sleep. */
+  now: number;
 }
 
 export interface LedgerStore {
@@ -51,11 +70,21 @@ export interface LedgerStore {
    * intent, and both send. `INSERT … ON CONFLICT DO NOTHING RETURNING *`
    * is the shape; so is a conditional put. A loop is not.
    */
-  claim(intent: Omit<EffectRecord, 'attempts'>): Promise<ClaimResult>;
-  /** Replace a record. Only the owner of a claim calls this. */
-  settle(record: EffectRecord): Promise<void>;
-  /** Remove a record, so the next claim is fresh. */
-  discard(key: string): Promise<void>;
+  claim(
+    intent: Omit<EffectRecord, 'attempts' | 'owner' | 'leaseUntil'>,
+    options: ClaimOptions,
+  ): Promise<ClaimResult>;
+  /**
+   * Replace a record, only if `token` still holds the claim.
+   *
+   * Implementations MUST refuse to move a record out of 'done'. A
+   * completed write whose acknowledgement was lost gets retried, and a
+   * retry that is allowed to demote a record to 'failed' erases a result
+   * the caller already received.
+   */
+  settle(record: EffectRecord, token: string): Promise<void>;
+  /** Remove a record, only if `token` still holds the claim. */
+  discard(key: string, token: string): Promise<void>;
   get(key: string): Promise<EffectRecord | undefined>;
 }
 
@@ -69,6 +98,59 @@ export type Reconciliation =
   | { state: 'performed'; result: unknown }
   | { state: 'not-performed' }
   | { state: 'unknown' };
+
+export interface LedgerOptions {
+  /**
+   * How long a claim is honoured before another caller may reconcile it.
+   *
+   * Too short and a slow provider call gets reconciled out from under
+   * itself; too long and a crashed worker blocks the key. It should
+   * exceed the tool's worst-case latency, not its median.
+   */
+  leaseMs?: number;
+  /** How long to wait for an in-flight claim to finish before giving up. */
+  waitMs?: number;
+  /** Poll interval while waiting. */
+  pollMs?: number;
+  /** Clock, injectable for tests. */
+  clock?: () => number;
+}
+
+/** Thrown when another caller holds the claim and did not finish in time. */
+export class EffectInFlightError extends LedgerError {
+  constructor(readonly record: EffectRecord) {
+    super(
+      `Effect ${record.key} (${record.tool}) is being performed by another caller whose claim ` +
+        `runs to ${new Date(record.leaseUntil ?? 0).toISOString()}. Retry after that, or wait ` +
+        'longer — starting a second attempt now would duplicate it.',
+      'inFlight',
+    );
+    this.name = 'EffectInFlightError';
+  }
+}
+
+/**
+ * Thrown when the effect happened but recording it did not.
+ *
+ * The distinction matters: the caller's email WAS sent, and the result is
+ * on this error. Treating a storage failure like a tool failure writes a
+ * 'failed' record over a completed one and turns a success into an
+ * unresolved effect.
+ */
+export class SettlementError extends LedgerError {
+  constructor(
+    readonly key: string,
+    readonly result: unknown,
+    readonly cause: unknown,
+  ) {
+    super(
+      `Effect ${key} was performed successfully but its result could not be recorded. ` +
+        'The effect HAS happened — do not retry it; record the result on this error.',
+      'settlement',
+    );
+    this.name = 'SettlementError';
+  }
+}
 
 export interface EffectSpec<T> {
   /** Names the tool. Recorded, and compared on replay. */
@@ -124,7 +206,20 @@ export class EffectNotPerformed extends Error {
 }
 
 export class EffectLedger {
-  constructor(private readonly store: LedgerStore) {}
+  readonly #leaseMs: number;
+  readonly #waitMs: number;
+  readonly #pollMs: number;
+  readonly #clock: () => number;
+
+  constructor(
+    private readonly store: LedgerStore,
+    options: LedgerOptions = {},
+  ) {
+    this.#leaseMs = options.leaseMs ?? 30_000;
+    this.#waitMs = options.waitMs ?? this.#leaseMs;
+    this.#pollMs = options.pollMs ?? 25;
+    this.#clock = options.clock ?? Date.now;
+  }
 
   /**
    * Perform `spec` at most once for `key`, across retries and replays.
@@ -142,7 +237,10 @@ export class EffectLedger {
     }
     const argsHash = hashArgs(spec.args);
 
-    const claim = await this.store.claim({ key, status: 'intent', tool: spec.tool, argsHash });
+    const claim = await this.store.claim(
+      { key, status: 'intent', tool: spec.tool, argsHash },
+      { leaseMs: this.#leaseMs, now: this.#clock() },
+    );
     const existing = claim.record;
     if (typeof existing?.key !== 'string' || typeof existing.attempts !== 'number') {
       throw new LedgerError(`Store returned a malformed record for ${key}`, 'badStore');
@@ -153,30 +251,93 @@ export class EffectLedger {
       // start the effect, and must not start it now.
       this.assertSameEffect(existing, spec.tool, argsHash);
       if (existing.status === 'done') return existing.result as T;
-      return this.resolve(existing, spec);
+      return this.contend(existing, spec);
+    }
+    if (typeof claim.token !== 'string' || claim.token.length === 0) {
+      throw new LedgerError(`Store granted a claim for ${key} without a token`, 'badStore');
     }
 
+    let result: T;
     try {
-      const result = await spec.perform();
-      await this.store.settle({ ...existing, status: 'done', result, error: undefined });
-      return result;
+      result = await spec.perform();
     } catch (error) {
-      if (error instanceof EffectNotPerformed) {
-        // The tool asserts nothing reached the far side, so the key is
-        // released rather than left to haunt the next replay.
-        await this.store.discard(key);
-        throw error;
-      }
-      // Everything else is maybe-performed. A timeout is the canonical
-      // case: the request may well have been processed before the socket
-      // gave up. The intent stays, and reconcile decides later.
-      await this.store.settle({
-        ...existing,
-        status: 'failed',
-        error: error instanceof Error ? error.message : String(error),
-      });
+      await this.recordFailure(existing, claim.token, error);
       throw error;
     }
+
+    // Deliberately outside the try above. A storage error here is NOT a
+    // tool failure: the effect happened, and writing 'failed' over it
+    // would erase a result the caller is about to receive.
+    try {
+      await this.store.settle(
+        { ...existing, status: 'done', result, error: undefined },
+        claim.token,
+      );
+    } catch (cause) {
+      throw new SettlementError(key, result, cause);
+    }
+    return result;
+  }
+
+  private async recordFailure(
+    record: EffectRecord,
+    token: string,
+    error: unknown,
+  ): Promise<void> {
+    if (error instanceof EffectNotPerformed) {
+      // The tool asserts nothing reached the far side, so the key is
+      // released rather than left to haunt the next replay.
+      await this.store.discard(record.key, token);
+      return;
+    }
+    // Everything else is maybe-performed. A timeout is the canonical case:
+    // the request may well have been processed before the socket gave up.
+    // The record stays, and reconcile decides later.
+    //
+    // The lease goes with it. This caller has stopped trying, so making
+    // the next one wait out a lease nobody is using turns a resolvable
+    // effect into a stall.
+    await this.store.settle(
+      {
+        ...record,
+        status: 'failed',
+        error: error instanceof Error ? error.message : String(error),
+        leaseUntil: undefined,
+      },
+      token,
+    );
+  }
+
+  /**
+   * Another caller holds the record. Wait for it, or reconcile it.
+   *
+   * Reconciling a claim that is still live is how a "safe" ledger sends
+   * two emails: the winner is inside `perform`, the provider has not seen
+   * the request yet, reconcile truthfully answers "not performed", the
+   * loser deletes the record and sends — and then the winner's request
+   * arrives too. So a live lease is waited out, never reconciled.
+   */
+  private async contend<T>(record: EffectRecord, spec: EffectSpec<T>): Promise<T> {
+    const deadline = this.#clock() + this.#waitMs;
+    let current = record;
+
+    while (this.leaseHeld(current) && this.#clock() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, this.#pollMs));
+      const seen = await this.store.get(current.key);
+      if (!seen) return this.once(record.key, spec);
+      current = seen;
+      if (current.status === 'done') return current.result as T;
+    }
+    if (this.leaseHeld(current)) throw new EffectInFlightError(current);
+    return this.resolve(current, spec);
+  }
+
+  private leaseHeld(record: EffectRecord): boolean {
+    return (
+      record.status !== 'done' &&
+      typeof record.leaseUntil === 'number' &&
+      record.leaseUntil > this.#clock()
+    );
   }
 
   /**
@@ -186,14 +347,20 @@ export class EffectLedger {
     if (!spec.reconcile) throw new UnresolvedEffectError(record);
 
     const verdict = await spec.reconcile(record);
+    // The owner's token, so a stale worker that wakes up cannot overwrite
+    // whatever this reconciliation concludes.
+    const token = record.owner ?? '';
     if (verdict?.state === 'performed') {
-      await this.store.settle({ ...record, status: 'done', result: verdict.result, error: undefined });
+      await this.store.settle(
+        { ...record, status: 'done', result: verdict.result, error: undefined },
+        token,
+      );
       return verdict.result as T;
     }
     if (verdict?.state === 'not-performed') {
       // Safe to run: the far side never saw it. Clearing the record first
       // means the retry claims a genuinely fresh key.
-      await this.store.discard(record.key);
+      await this.store.discard(record.key, token);
       return this.once(record.key, spec);
     }
     throw new UnresolvedEffectError(record);
@@ -222,12 +389,16 @@ export class EffectLedger {
   async settleManually(key: string, result: unknown): Promise<void> {
     const record = await this.store.get(key);
     if (!record) throw new LedgerError(`No effect recorded for ${key}`, 'notClaimed');
-    await this.store.settle({ ...record, status: 'done', result, error: undefined });
+    await this.store.settle(
+      { ...record, status: 'done', result, error: undefined },
+      record.owner ?? '',
+    );
   }
 
   /** Release a key an operator established was never performed. */
   async discardManually(key: string): Promise<void> {
-    await this.store.discard(key);
+    const record = await this.store.get(key);
+    await this.store.discard(key, record?.owner ?? '');
   }
 
   /** Every effect whose outcome is still unknown. */
