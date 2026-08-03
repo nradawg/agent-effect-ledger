@@ -105,7 +105,22 @@ function number(value: number): string {
  */
 function structure(object: object, seen: Set<object>): string {
   if (Array.isArray(object)) {
-    return `[${object.map((item) => canonicalize(item, seen)).join(',')}]`;
+    // Index by index, not `.map`. Map SKIPS holes, so `[]` and `[,]` both
+    // canonicalize to `[]` — and a provider that serializes the second as
+    // `[null]` is being sent a different argument than the hash claims.
+    const items: string[] = [];
+    for (let i = 0; i < object.length; i++) {
+      items.push(i in object ? canonicalize(object[i], seen) : 'hole');
+    }
+    // Named properties on an array are invisible to index iteration, so
+    // they would drop out of the hash entirely.
+    if (Object.keys(object).length !== items.filter((item) => item !== 'hole').length) {
+      throw new LedgerError(
+        'An array carries named properties, which cannot be part of an idempotency key',
+        'badArgs',
+      );
+    }
+    return `[${items.join(',')}]`;
   }
   if (object instanceof Date) {
     const time = object.getTime();

@@ -105,7 +105,7 @@ export interface LedgerStore {
    * human resolving a stuck effect needs to be able to say what happened
    * regardless of what the ledger believes.
    */
-  override(key: string, record: EffectRecord | undefined): Promise<void>;
+  override(key: string, record: EffectRecord | undefined, expectAttempts?: number): Promise<void>;
   get(key: string): Promise<EffectRecord | undefined>;
 }
 
@@ -133,6 +133,16 @@ export type Reconciliation =
       certain?: boolean;
     }
   | { state: 'unknown' };
+
+export interface ManualOptions {
+  /**
+   * Proceed even against a live claim or a completed record.
+   *
+   * Named to be uncomfortable, because it can duplicate an effect that is
+   * happening right now.
+   */
+  force?: boolean;
+}
 
 export interface LedgerOptions {
   /**
@@ -458,13 +468,26 @@ export class EffectLedger {
       // So a second call needs one of two guarantees, and neither can be
       // inferred: the provider collapses repeats of this key, or the
       // probe can say the window is closed.
-      if (!spec.safeToRepeat && verdict.certain !== true) {
+      //
+      // `certain` is about the PROVIDER's window, and that is only enough
+      // when the local attempt has finished. A lapsed 'intent' means the
+      // previous worker never came back to report — it may be paused
+      // inside `perform` and about to call. No probe of the far side can
+      // see a request the near side has not sent yet, so only the
+      // provider collapsing repeats makes a second call safe there.
+      const finished = taken.record.status === 'failed';
+      const unlocked = spec.safeToRepeat === true || (finished && verdict.certain === true);
+      if (!unlocked) {
         throw new UnresolvedEffectError(
           taken.record,
-          'the provider has no record of it — but a request that has not arrived yet looks ' +
-            'exactly the same. Set `safeToRepeat` if the tool sends this key as a ' +
-            'provider-side idempotency key, or return `certain: true` when the probe can ' +
-            'rule out a late arrival',
+          finished
+            ? 'the provider has no record of it — but a request that has not arrived yet looks ' +
+              'exactly the same. Set `safeToRepeat` if the tool sends this key as a ' +
+              'provider-side idempotency key, or return `certain: true` when the probe can ' +
+              'rule out a late arrival'
+            : 'its claim lapsed without the previous attempt reporting back, so that attempt ' +
+              'may still be inside the call. No probe of the provider can see a request that ' +
+              'has not been sent yet — only `safeToRepeat` makes a second call safe here',
         );
       }
       await this.store.discard(taken.record.key, token);
@@ -492,23 +515,56 @@ export class EffectLedger {
     }
   }
 
-  /** Record the outcome of an effect an operator resolved by hand. */
-  async settleManually(key: string, result: unknown): Promise<void> {
+  /**
+   * Record the outcome of an effect an operator resolved by hand.
+   *
+   * Refuses while a claim is live. An operator settling an effect that is
+   * still being performed overwrites a result that is about to arrive, and
+   * the caller who receives it never learns their answer was replaced.
+   */
+  async settleManually(key: string, result: unknown, options: ManualOptions = {}): Promise<void> {
     const record = await this.store.get(key);
     if (!record) throw new LedgerError(`No effect recorded for ${key}`, 'notClaimed');
-    await this.store.override(key, {
-      ...record,
-      status: 'done',
-      result,
-      error: undefined,
-      owner: undefined,
-      leaseUntil: undefined,
-    });
+    this.assertRecoverable(record, options, 'settle');
+    await this.store.override(
+      key,
+      { ...record, status: 'done', result, error: undefined, owner: undefined, leaseUntil: undefined },
+      record.attempts,
+    );
   }
 
-  /** Release a key an operator established was never performed. */
-  async discardManually(key: string): Promise<void> {
-    await this.store.override(key, undefined);
+  /**
+   * Release a key an operator established was never performed.
+   *
+   * Refuses while a claim is live, for the sharper version of the same
+   * reason: discarding frees the key, another caller performs, and the
+   * original remote call is still in flight. Fencing stops the first
+   * worker from RECORDING its result; nothing can stop it from happening.
+   */
+  async discardManually(key: string, options: ManualOptions = {}): Promise<void> {
+    const record = await this.store.get(key);
+    if (!record) return;
+    this.assertRecoverable(record, options, 'discard');
+    await this.store.override(key, undefined, record.attempts);
+  }
+
+  private assertRecoverable(record: EffectRecord, options: ManualOptions, verb: string): void {
+    if (options.force === true) return;
+    if (this.leaseHeld(record)) {
+      throw new LedgerError(
+        `Cannot ${verb} ${record.key} by hand: a claim is live until ` +
+          `${new Date(record.leaseUntil ?? 0).toISOString()} and the effect may be in progress. ` +
+          'Wait for it, or pass { force: true } accepting that this can duplicate or discard a ' +
+          'result that is about to arrive.',
+        'inFlight',
+      );
+    }
+    if (record.status === 'done' && verb === 'settle') {
+      throw new LedgerError(
+        `Effect ${record.key} is already recorded as done; pass { force: true } to replace it`,
+        'fenced',
+      );
+    }
   }
 
   /** Every effect whose outcome is still unknown. */

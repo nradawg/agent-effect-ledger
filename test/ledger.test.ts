@@ -418,7 +418,7 @@ describe('leases', () => {
         perform,
         reconcile: async () => ({ state: 'not-performed' }),
       }),
-    ).rejects.toThrow(/has not arrived yet looks exactly the same/);
+    ).rejects.toThrow(/may still be inside the call/);
     expect(perform).not.toHaveBeenCalled();
   });
 
@@ -694,6 +694,22 @@ describe('hashArgs', () => {
   it('hashes a repeated (non-cyclic) reference fine', () => {
     const shared = { x: 1 };
     expect(() => hashArgs({ a: shared, b: shared })).not.toThrow();
+  });
+
+  it('separates a hole from an absent element', () => {
+    // Array.map SKIPS holes, so `[]` and `[,]` canonicalize the same —
+    // and a provider that serializes the second as `[null]` is being sent
+    // a different argument than the hash claims.
+    const sparse = [1, , 3] as unknown[];
+    expect(hashArgs(sparse)).not.toBe(hashArgs([1, undefined, 3]));
+    expect(hashArgs([])).not.toBe(hashArgs([, ] as unknown[]));
+    expect(hashArgs([1, 2])).toBe(hashArgs([1, 2]));
+  });
+
+  it('refuses named properties hiding on an array', () => {
+    const tagged = [1, 2] as unknown[] & { note?: string };
+    tagged.note = 'invisible to index iteration';
+    expect(() => hashArgs(tagged)).toThrow(/named properties/);
   });
 
   it('separates two different dates', () => {

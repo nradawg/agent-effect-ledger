@@ -92,7 +92,18 @@ export function createMemoryStore(): MemoryStore {
       records.set(key, record);
       return { record: { ...record }, token };
     },
-    async override(key, record) {
+    async override(key, record, expectAttempts) {
+      const existing = records.get(key);
+      // Conditional on what the operator looked at. Between reading the
+      // record and deciding, the effect can have completed on its own, and
+      // an unconditional write replaces an answer someone already has.
+      if (expectAttempts !== undefined && existing !== undefined && existing.attempts !== expectAttempts) {
+        throw new LedgerError(
+          `Cannot override ${key}: it changed since it was read (attempt ` +
+            `${expectAttempts} → ${existing.attempts})`,
+          'fenced',
+        );
+      }
       if (record === undefined) records.delete(key);
       else records.set(key, { ...record });
     },
