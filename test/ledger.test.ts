@@ -1,0 +1,430 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  Causal,
+  EffectLedger,
+  EffectNotPerformed,
+  LedgerError,
+  UnresolvedEffectError,
+  canonicalize,
+  createMemoryStore,
+  hashArgs,
+  type EffectRecord,
+  type LedgerStore,
+} from '../src/index.js';
+
+const send = (log: string[], what: string) => async () => {
+  log.push(what);
+  return `sent:${what}`;
+};
+
+// ---------------------------------------------------------------------------
+// The two key derivations that look right
+// ---------------------------------------------------------------------------
+
+describe('causal keys', () => {
+  it('suppresses a retry of the same effect', () => {
+    // Replay re-issues from the top and must reproduce the keys exactly.
+    const first = Causal.root('run-1');
+    const second = Causal.root('run-1');
+    expect([first.next(), first.next()]).toEqual([second.next(), second.next()]);
+  });
+
+  it('does NOT collide across forks — the step-index failure', () => {
+    // Two branches both reach their own effect 0. Under step-index keys
+    // they hash the same and one branch's send is dropped as a duplicate.
+    const root = Causal.root('run-1');
+    const left = root.fork('plan-a');
+    const right = root.fork('plan-b');
+    expect(left.next()).not.toBe(right.next());
+  });
+
+  it('does NOT collapse two identical sends — the args-hash failure', () => {
+    // Same tool, same payload, deliberately twice. Under an args hash the
+    // second is indistinguishable from a retry of the first.
+    const ctx = Causal.root('run-1');
+    expect(ctx.next()).not.toBe(ctx.next());
+  });
+
+  it('reproduces fork keys on replay', () => {
+    const build = () => {
+      const root = Causal.root('run-1');
+      const branch = root.fork('plan-a');
+      return [root.next(), branch.next(), branch.next()];
+    };
+    expect(build()).toEqual(build());
+  });
+
+  it('refuses two branches sharing a label', () => {
+    // They would share every key underneath them.
+    const root = Causal.root('run-1');
+    root.fork('plan-a');
+    expect(() => root.fork('plan-a')).toThrow(/already has a branch/);
+  });
+
+  it('keeps sibling ancestries distinct even when labels look alike', () => {
+    const root = Causal.root('run-1');
+    expect(root.fork('a/b').path).not.toBe(root.fork('a').fork('b').path);
+  });
+
+  it('separates runs', () => {
+    expect(Causal.root('run-1').next()).not.toBe(Causal.root('run-2').next());
+  });
+
+  it('counts what it issued', () => {
+    const ctx = Causal.root('run-1');
+    ctx.next();
+    ctx.next();
+    expect(ctx.issued).toBe(2);
+  });
+
+  it('resumes mid-run when told where', () => {
+    const fresh = Causal.root('run-1');
+    fresh.next();
+    fresh.next();
+    const resumed = Causal.root('run-1');
+    resumed.resumeAt(2);
+    expect(resumed.next()).toBe(fresh.next());
+  });
+
+  it('rejects a nonsensical resume', () => {
+    expect(() => Causal.root('run-1').resumeAt(-1)).toThrow(/non-negative integer/);
+  });
+
+  it('rejects an empty run id or fork label', () => {
+    expect(() => Causal.root('')).toThrow(/run id is required/);
+    expect(() => Causal.root('r').fork('')).toThrow(/non-empty label/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Exactly once
+// ---------------------------------------------------------------------------
+
+describe('once', () => {
+  it('performs an effect a single time across replays', async () => {
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store);
+    const log: string[] = [];
+
+    for (let replay = 0; replay < 3; replay++) {
+      const ctx = Causal.root('run-1');
+      const result = await ledger.once(ctx.next(), {
+        tool: 'email.send',
+        args: { to: 'a@b.c' },
+        perform: send(log, 'welcome'),
+      });
+      expect(result).toBe('sent:welcome');
+    }
+    expect(log).toEqual(['welcome']);
+  });
+
+  it('performs both halves of a fork', async () => {
+    const ledger = new EffectLedger(createMemoryStore());
+    const log: string[] = [];
+    const root = Causal.root('run-1');
+
+    for (const label of ['plan-a', 'plan-b']) {
+      const branch = root.fork(label);
+      await ledger.once(branch.next(), {
+        tool: 'email.send',
+        args: { to: 'a@b.c' },
+        perform: send(log, label),
+      });
+    }
+    expect(log).toEqual(['plan-a', 'plan-b']);
+  });
+
+  it('performs two deliberately identical sends', async () => {
+    const ledger = new EffectLedger(createMemoryStore());
+    const log: string[] = [];
+    const ctx = Causal.root('run-1');
+    for (let i = 0; i < 2; i++) {
+      await ledger.once(ctx.next(), {
+        tool: 'sms.send',
+        args: { body: 'reminder' },
+        perform: send(log, 'reminder'),
+      });
+    }
+    expect(log).toEqual(['reminder', 'reminder']);
+  });
+
+  it('lets exactly one of two concurrent workers perform the effect', async () => {
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store);
+    const log: string[] = [];
+    const key = Causal.root('run-1').next();
+    const spec = {
+      tool: 'email.send',
+      args: {},
+      perform: async () => {
+        log.push('sent');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return 'ok';
+      },
+      reconcile: async () => ({ state: 'performed', result: 'ok' }) as const,
+    };
+    await Promise.all([ledger.once(key, spec), ledger.once(key, spec)]);
+    expect(log).toEqual(['sent']);
+  });
+
+  it('returns the recorded result without calling perform again', async () => {
+    const ledger = new EffectLedger(createMemoryStore());
+    const key = Causal.root('run-1').next();
+    await ledger.once(key, { tool: 't', args: 1, perform: async () => 'first' });
+    const perform = vi.fn(async () => 'second');
+    expect(await ledger.once(key, { tool: 't', args: 1, perform })).toBe('first');
+    expect(perform).not.toHaveBeenCalled();
+  });
+
+  it('rejects an effect with no key or tool', async () => {
+    const ledger = new EffectLedger(createMemoryStore());
+    await expect(ledger.once('', { tool: 't', args: 1, perform: async () => 1 })).rejects.toThrow(
+      /needs a key/,
+    );
+    await expect(
+      ledger.once('k', { tool: '', args: 1, perform: async () => 1 }),
+    ).rejects.toThrow(/no tool name/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The crash window
+// ---------------------------------------------------------------------------
+
+describe('intent without result', () => {
+  const stranded = async (): Promise<{ store: ReturnType<typeof createMemoryStore>; key: string }> => {
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store);
+    const key = Causal.root('run-1').next();
+    await expect(
+      ledger.once(key, {
+        tool: 'email.send',
+        args: { to: 'a@b.c' },
+        perform: async () => {
+          throw new Error('socket hang up');
+        },
+      }),
+    ).rejects.toThrow(/socket hang up/);
+    return { store, key };
+  };
+
+  it('refuses to guess when no reconcile is offered', async () => {
+    // Retrying may duplicate and skipping may lose, so neither happens.
+    const { store, key } = await stranded();
+    const ledger = new EffectLedger(store);
+    await expect(
+      ledger.once(key, { tool: 'email.send', args: { to: 'a@b.c' }, perform: async () => 'x' }),
+    ).rejects.toThrow(UnresolvedEffectError);
+  });
+
+  it('adopts the result when the tool says it landed', async () => {
+    const { store, key } = await stranded();
+    const ledger = new EffectLedger(store);
+    const perform = vi.fn(async () => 'would duplicate');
+    const result = await ledger.once(key, {
+      tool: 'email.send',
+      args: { to: 'a@b.c' },
+      perform,
+      reconcile: async () => ({ state: 'performed', result: 'message-9' }),
+    });
+    expect(result).toBe('message-9');
+    expect(perform).not.toHaveBeenCalled();
+    expect((await store.get(key))!.status).toBe('done');
+  });
+
+  it('retries when the tool says it never landed', async () => {
+    const { store, key } = await stranded();
+    const ledger = new EffectLedger(store);
+    const log: string[] = [];
+    const result = await ledger.once(key, {
+      tool: 'email.send',
+      args: { to: 'a@b.c' },
+      perform: send(log, 'retry'),
+      reconcile: async () => ({ state: 'not-performed' }),
+    });
+    expect(result).toBe('sent:retry');
+    expect(log).toEqual(['retry']);
+  });
+
+  it('still refuses when the tool cannot tell', async () => {
+    const { store, key } = await stranded();
+    const ledger = new EffectLedger(store);
+    await expect(
+      ledger.once(key, {
+        tool: 'email.send',
+        args: { to: 'a@b.c' },
+        perform: async () => 'x',
+        reconcile: async () => ({ state: 'unknown' }),
+      }),
+    ).rejects.toThrow(/outcome is unknown/);
+  });
+
+  it('surfaces the record on the error so an operator can find it', async () => {
+    const { store, key } = await stranded();
+    const ledger = new EffectLedger(store);
+    try {
+      await ledger.once(key, { tool: 'email.send', args: { to: 'a@b.c' }, perform: async () => 1 });
+      expect.unreachable();
+    } catch (error) {
+      const record = (error as UnresolvedEffectError).record;
+      expect(record.key).toBe(key);
+      expect(record.tool).toBe('email.send');
+    }
+  });
+
+  it('releases the key when the tool states nothing was sent', async () => {
+    // A 400 on a malformed payload should not need a human to unstick.
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store);
+    const key = Causal.root('run-1').next();
+    await expect(
+      ledger.once(key, {
+        tool: 'email.send',
+        args: {},
+        perform: async () => {
+          throw new EffectNotPerformed('rejected: no recipient');
+        },
+      }),
+    ).rejects.toThrow(EffectNotPerformed);
+    expect(await store.get(key)).toBeUndefined();
+
+    const log: string[] = [];
+    await ledger.once(key, { tool: 'email.send', args: {}, perform: send(log, 'fixed') });
+    expect(log).toEqual(['fixed']);
+  });
+
+  it('lets an operator settle or discard by hand', async () => {
+    const { store, key } = await stranded();
+    const ledger = new EffectLedger(store);
+    await ledger.settleManually(key, 'resolved by hand');
+    expect(await ledger.once(key, { tool: 'email.send', args: { to: 'a@b.c' }, perform: async () => 'no' })).toBe(
+      'resolved by hand',
+    );
+    await ledger.discardManually(key);
+    expect(await store.get(key)).toBeUndefined();
+  });
+
+  it('lists what is still unresolved', async () => {
+    const { store } = await stranded();
+    const ledger = new EffectLedger(store);
+    expect(await ledger.pending()).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Divergence
+// ---------------------------------------------------------------------------
+
+describe('divergence', () => {
+  it('refuses a replay that reaches the same key with different arguments', async () => {
+    // Serving the old result answers a question nobody asked; performing
+    // the new one duplicates under a key that already describes a first.
+    const ledger = new EffectLedger(createMemoryStore());
+    const key = Causal.root('run-1').next();
+    await ledger.once(key, { tool: 'email.send', args: { to: 'a@b.c' }, perform: async () => 'ok' });
+    await expect(
+      ledger.once(key, { tool: 'email.send', args: { to: 'z@z.z' }, perform: async () => 'ok' }),
+    ).rejects.toThrow(/took a different path/);
+  });
+
+  it('refuses a replay that reaches the same key with a different tool', async () => {
+    const ledger = new EffectLedger(createMemoryStore());
+    const key = Causal.root('run-1').next();
+    await ledger.once(key, { tool: 'email.send', args: 1, perform: async () => 'ok' });
+    await expect(ledger.once(key, { tool: 'sms.send', args: 1, perform: async () => 'ok' })).rejects.toThrow(
+      /took a different path/,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Argument hashing
+// ---------------------------------------------------------------------------
+
+describe('hashArgs', () => {
+  it('ignores key order', () => {
+    // Insertion order would make an identical replay look diverged.
+    expect(hashArgs({ a: 1, b: 2 })).toBe(hashArgs({ b: 2, a: 1 }));
+  });
+
+  it('treats an explicit undefined as absent', () => {
+    expect(hashArgs({ a: 1, b: undefined })).toBe(hashArgs({ a: 1 }));
+  });
+
+  it('hashes -0 and 0 alike, because they are ===', () => {
+    // JSON.stringify writes them differently, so a replay passing one
+    // where the run recorded the other would read as divergence.
+    expect(hashArgs(-0)).toBe(hashArgs(0));
+  });
+
+  it('separates null from the string "null"', () => {
+    expect(hashArgs(null)).not.toBe(hashArgs('null'));
+    expect(hashArgs(1)).not.toBe(hashArgs('1'));
+    expect(hashArgs([1, 2])).not.toBe(hashArgs('1,2'));
+  });
+
+  it('separates nesting that flattens to the same text', () => {
+    expect(hashArgs({ a: { b: 1 } })).not.toBe(hashArgs({ 'a.b': 1 }));
+  });
+
+  it('refuses values that cannot be compared', () => {
+    expect(() => hashArgs(NaN)).toThrow(/not equal to itself/);
+    expect(() => hashArgs(Infinity)).toThrow(/cannot be hashed/);
+    expect(() => hashArgs(() => 1)).toThrow(/cannot be part of/);
+    const cycle: Record<string, unknown> = {};
+    cycle['self'] = cycle;
+    expect(() => hashArgs(cycle)).toThrow(/cycle/);
+  });
+
+  it('hashes a repeated (non-cyclic) reference fine', () => {
+    const shared = { x: 1 };
+    expect(() => hashArgs({ a: shared, b: shared })).not.toThrow();
+  });
+
+  it('handles bigint', () => {
+    expect(canonicalize(1n)).toBe('big:1');
+    expect(hashArgs(1n)).not.toBe(hashArgs(1));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Store contract
+// ---------------------------------------------------------------------------
+
+describe('store contract', () => {
+  it('rejects a store that returns a malformed record', async () => {
+    const broken: LedgerStore = {
+      async claim() {
+        return { record: {} as EffectRecord, won: false };
+      },
+      async settle() {},
+      async discard() {},
+      async get() {
+        return undefined;
+      },
+    };
+    await expect(
+      new EffectLedger(broken).once('k', { tool: 't', args: 1, perform: async () => 1 }),
+    ).rejects.toThrow(/malformed record/);
+  });
+
+  it('reports a store that cannot list', async () => {
+    const minimal: LedgerStore = {
+      async claim(intent) {
+        return { record: { ...intent, attempts: 1 }, won: true };
+      },
+      async settle() {},
+      async discard() {},
+      async get() {
+        return undefined;
+      },
+    };
+    await expect(new EffectLedger(minimal).pending()).rejects.toThrow(/cannot list/);
+  });
+
+  it('refuses to settle a key it never claimed', async () => {
+    await expect(new EffectLedger(createMemoryStore()).settleManually('nope', 1)).rejects.toThrow(
+      LedgerError,
+    );
+  });
+});
