@@ -805,3 +805,50 @@ describe('store contract', () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// A superseded attempt still reports its own error
+// ---------------------------------------------------------------------------
+
+describe('superseded attempt', () => {
+  it('raises the tool\'s "not performed", not a fencing error, when the claim was taken over', async () => {
+    let now = 1_000;
+    const store = createMemoryStore();
+    const ledger = new EffectLedger(store, { leaseMs: 100, waitMs: 0, pollMs: 1, clock: () => now });
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stalled = ledger
+      .once('k', {
+        tool: 'email.send',
+        args: {},
+        perform: async () => {
+          await gate;
+          throw new EffectNotPerformed('connection refused');
+        },
+      })
+      .catch((error: unknown) => error);
+    await vi.waitFor(() => expect(store.records.has('k')).toBe(true));
+
+    // The lease lapses and a second caller, with a provider-side
+    // guarantee, takes the key over and completes it.
+    now = 2_000;
+    const second = await ledger.once('k', {
+      tool: 'email.send',
+      args: {},
+      perform: async () => 'second',
+      reconcile: async () => ({ state: 'not-performed' }),
+      safeToRepeat: true,
+    });
+    expect(second).toBe('second');
+
+    // The first caller finally fails. It no longer owns the record, and
+    // must be told what its tool said — not that it was fenced.
+    release();
+    const error = await stalled;
+    expect(error).toBeInstanceOf(EffectNotPerformed);
+    expect((await store.get('k'))?.result).toBe('second');
+  });
+});
