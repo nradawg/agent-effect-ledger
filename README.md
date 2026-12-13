@@ -93,7 +93,64 @@ Completed is final. A completed write whose acknowledgement was lost gets retrie
 
 Also pinned: key order does not matter, `-0` and `0` hash alike (they are `===`), an explicit `undefined` property is **distinct** from an absent one (patch-shaped APIs give them different meanings), array holes are distinct from `undefined` elements, and `NaN`, cycles, functions, symbol keys, and named properties on arrays are all rejected rather than silently dropped.
 
+## The call id is not the key either
+
+A tool call arrives with an id the provider minted — `toolu_01…`, `call_…` — and it looks like an idempotency key. It is correlation: which result answers which call. A replay that re-samples the model gets a fresh id for the same decision, so a ledger keyed on it sends again, and a ledger that hashes it into the arguments calls every replay divergence.
+
+`runToolCalls` takes the shapes the APIs actually return and keys each call by position — which turn, which call within it:
+
+```ts
+import { fromAnthropic, runToolCalls, toAnthropicToolResults } from 'agent-effect-ledger';
+
+const run = Causal.root(runId);
+
+for (let turn = 0; ; turn++) {
+  const response = await anthropic.messages.create({ model, tools, messages, max_tokens });
+  messages.push({ role: 'assistant', content: response.content });
+  const calls = fromAnthropic(response);
+  if (calls.length === 0) break;
+
+  const outcomes = await runToolCalls(ledger, run.fork(`turn-${turn}`), calls, {
+    'crm.lookup': { readOnly: true, perform: ({ name }) => crm.find(name) },
+    'email.send': {
+      perform: ({ to, body }, effect) => mailer.send(to, body, { idempotencyKey: effect.key }),
+      safeToRepeat: true,
+      reconcile: async (record) => {
+        const found = await mailer.lookup(record.key);
+        return found ? { state: 'performed', result: found.id } : { state: 'not-performed' };
+      },
+    },
+  });
+  messages.push({ role: 'user', content: toAnthropicToolResults(outcomes) });
+}
+```
+
+`fromOpenAI` reads Chat Completions `tool_calls` and Responses API `function_call` items the same way, with `toOpenAIToolMessages` and `toOpenAIFunctionOutputs` on the way back. OpenAI arguments are a JSON *string*; they are parsed before hashing, so a replay that emits `{"cc":…,"to":…}` where the run recorded `{"to":…,"cc":…}` is the same call rather than divergence.
+
+### The retry the ledger never sees
+
+Hand a model `request timed out` as an ordinary tool error and it does the reasonable thing: it calls the tool again. That is a new turn, a new position, a new key — and if the first request landed, a second email, sent by a loop that never retried anything.
+
+So each call comes back as one of three outcomes, and they are worded differently to the model:
+
+| `status` | Means | The model is told |
+|---|---|---|
+| `done` | It happened — now, or in an earlier attempt (`replayed: true`) | the result |
+| `not-performed` | The tool vouches nothing was sent: `EffectNotPerformed`, an unknown tool name, a failed `readOnly` call | the error; it may try again |
+| `unresolved` | It may have happened: a timeout, a claim still in flight, a crash window nothing could reconcile | that the outcome is unknown and **not** to call it again |
+
+Per-call failures do not throw, because the other calls in the turn still need their results delivered. Divergence does — it is not about one call, it means the replay is no longer the run it claims to be.
+
+`examples/agent-loop.mjs` is the whole loop with a scripted model: it sends two emails, is killed before the transcript is saved, replays from the top under fresh call ids, and has still sent two.
+
+```bash
+npm run build && node examples/agent-loop.mjs
+```
+
 ## Known limitations
+
+**A replay has to reproduce the model's decisions, not just the run id.** Positional keys assume turn 3 of the replay is turn 3 of the run. Re-sample the model at a non-zero temperature and it may ask for something else; that is reported as divergence rather than performed, but it is not repaired. Replay from a saved transcript where there is one, and let the ledger cover the turn that was in flight.
+
 
 **`safeToRepeat` is a promise the ledger cannot verify.** It asserts the tool sends the effect key to the provider as an idempotency key. If it does not, a lapsed claim will duplicate, and nothing here will notice.
 
@@ -115,11 +172,13 @@ Five rounds. Every round found a way for the same email to go out twice:
 - Manual settle and discard were unconditional, so an operator could overwrite a result arriving that instant.
 - `Array.prototype.map` skips holes, so `[]` and `[,]` hashed identically.
 
+And one found later, the same way: a worker whose claim had been taken over, and whose tool then reported `EffectNotPerformed`, was handed the store's fencing error instead — so its caller could no longer tell *nothing was sent* from *something went wrong*.
+
 ## Test
 
 ```bash
 npm install
-npm test   # 63 tests: forks, replays, leases, takeover races, divergence, argument collisions
+npm test   # 80 tests: forks, replays, leases, takeover races, divergence, argument collisions, tool-call adapters
 ```
 
 ## License

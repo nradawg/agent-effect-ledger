@@ -351,7 +351,15 @@ export class EffectLedger {
     if (error instanceof EffectNotPerformed) {
       // The tool asserts nothing reached the far side, so the key is
       // released rather than left to haunt the next replay.
-      await this.store.discard(record.key, token);
+      try {
+        await this.store.discard(record.key, token);
+      } catch (fenced) {
+        // Same as below: the claim was taken over while this attempt was
+        // failing. The record is no longer this caller's to release, and
+        // the caller is owed the tool's own error, not a fencing one that
+        // hides the fact that nothing was sent.
+        if (!(fenced instanceof LedgerError) || fenced.code !== 'fenced') throw fenced;
+      }
       return;
     }
     // Everything else is maybe-performed. A timeout is the canonical case:
